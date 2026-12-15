@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""粘贴结果预览窗口：显示目标画布粘贴后的合成效果（不改真实画布）。"""
+"""粘贴结果预览窗口：CTk 壳 + tk.Canvas 显示合成图。"""
 
 from __future__ import annotations
 
 import tkinter as tk
 from typing import Callable, Optional, Tuple
 
+import customtkinter as ctk
 from PIL import Image, ImageTk
 
 from constants import (
@@ -28,10 +29,7 @@ def build_paste_result(
     patch: Image.Image,
     anchor: Pixel,
 ) -> Image.Image:
-    """
-    生成粘贴后的合成图（仅用于预览）。
-    若超出原画布，向右/下虚拟拓展（上限 MAX_CANVAS_SIZE），原图贴 (0,0)。
-    """
+    """生成粘贴后的合成图（仅用于预览）；越界则向右/下虚拟拓展。"""
     ax = max(0, int(anchor[0]))
     ay = max(0, int(anchor[1]))
     base = base.convert("RGBA")
@@ -54,11 +52,8 @@ def _checker(w: int, h: int) -> Image.Image:
     return img
 
 
-class PastePreviewWindow(tk.Toplevel):
-    """
-    弹出预览：标题「预览中」+「取消预览」按钮；
-    内容为粘贴后的完整图像（NEAREST 放大显示）。
-    """
+class PastePreviewWindow(ctk.CTkToplevel):
+    """弹出预览：CTk 工具条 + tk.Canvas 显示 NEAREST 放大结果。"""
 
     def __init__(
         self,
@@ -77,24 +72,17 @@ class PastePreviewWindow(tk.Toplevel):
         self.geometry("520x560")
         self.transient(master)
 
-        bar = tk.Frame(self, bg="#333333")
-        bar.pack(side=tk.TOP, fill=tk.X)
-        tk.Label(
-            bar,
-            text="预览中",
-            fg="#FFEE55",
-            bg="#333333",
-            font=("Microsoft YaHei", 12, "bold"),
-        ).pack(side=tk.LEFT, padx=10, pady=6)
-        tk.Button(bar, text="取消预览", command=self._do_cancel).pack(
-            side=tk.LEFT, padx=4, pady=4
+        bar = ctk.CTkFrame(self)
+        bar.pack(side="top", fill="x", padx=4, pady=4)
+        ctk.CTkLabel(
+            bar, text="预览中", font=ctk.CTkFont(size=14, weight="bold")
+        ).pack(side="left", padx=10, pady=6)
+        ctk.CTkButton(bar, text="取消预览", width=90, command=self._do_cancel).pack(
+            side="left", padx=4
         )
-        tk.Label(
-            bar,
-            text="关闭本窗可继续移动剪贴板定位",
-            fg="#CCCCCC",
-            bg="#333333",
-        ).pack(side=tk.LEFT, padx=8)
+        ctk.CTkLabel(bar, text="关闭本窗可继续移动剪贴板定位").pack(
+            side="left", padx=8
+        )
 
         m = max(w, h, 1)
         zoom = max(MIN_ZOOM, min(MAX_ZOOM, TARGET_VIEW_PX // m))
@@ -102,13 +90,16 @@ class PastePreviewWindow(tk.Toplevel):
         display = composed.resize((w * zoom, h * zoom), Image.Resampling.NEAREST)
         self._photo = ImageTk.PhotoImage(display)
 
+        # 像素显示仍用 tk.Canvas
+        host = tk.Frame(self)
+        host.pack(padx=8, pady=8)
         canvas = tk.Canvas(
-            self,
+            host,
             width=w * zoom,
             height=h * zoom,
             highlightthickness=0,
         )
-        canvas.pack(padx=8, pady=8)
+        canvas.pack()
         canvas.create_image(0, 0, anchor=tk.NW, image=self._photo)
 
         self.protocol("WM_DELETE_WINDOW", self._do_cancel)

@@ -43,7 +43,7 @@ def main() -> int:
         shutil.rmtree(old_dir, ignore_errors=True)
         print(f"已删除旧目录: {old_dir}")
 
-    # --onefile：只输出一个 exe；配置不打进包，运行时读 exe 旁 pd_config.json
+    # --onefile：只输出一个 exe；--collect-all customtkinter：打包主题资源
     cmd = [
         str(venv_py),
         "-m",
@@ -54,6 +54,8 @@ def main() -> int:
         "--windowed",
         "--name",
         "MCTextureEditor",
+        "--collect-all",
+        "customtkinter",
         "--paths",
         str(src),
         "--distpath",
@@ -85,6 +87,7 @@ def main() -> int:
                 "target_view_px": 512,
                 "undo_max_depth": 32,
                 "default_grid": True,
+                "dark_mode": False,
                 "console_geometry": "420x640",
                 "canvas_geometry": "640x700",
                 "min_view_zoom": 0.25,

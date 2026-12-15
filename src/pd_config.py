@@ -21,6 +21,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "target_view_px": 512,
     "undo_max_depth": 32,
     "default_grid": True,
+    "dark_mode": False,
     "console_geometry": "420x640",
     "canvas_geometry": "640x700",
     "min_view_zoom": 0.25,
@@ -69,6 +70,20 @@ def write_default_config(path: Path | None = None, *, overwrite: bool = False) -
         json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
         f.write("\n")
     return path
+
+
+def save_config_value(key: str, value: Any) -> None:
+    """合并写入单项配置到 exe 同目录 pd_config.json（保留其它键）。"""
+    cfg = load_config()
+    cfg[key] = value
+    path = config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+    except OSError as exc:
+        print(f"警告: 无法写入 {path}: {exc}", file=sys.stderr)
 
 
 def apply_config_to_constants(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:

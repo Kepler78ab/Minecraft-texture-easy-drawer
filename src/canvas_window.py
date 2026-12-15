@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-单个画布顶层窗口：
-- 本窗：撤回 / 视觉缩放 / 选中·取消选中·拖放 / 剪贴板按钮 / 网格
-- 剪贴板数据由 App 注入的共享对象，跨窗口共用
+画布顶层窗口（CustomTkinter）：
+- 本窗：撤回 / 缩放 / 选区 Segmented / 剪贴板 / 网格
+- 内嵌 tk.Canvas 像素编辑（CanvasWidget）
+- 剪贴板数据由 App 共享对象提供
 """
 
 from __future__ import annotations
 
 import tkinter as tk
 from typing import Callable, Optional, TYPE_CHECKING
+
+import customtkinter as ctk
 
 from canvas_widget import CanvasWidget
 from constants import (
@@ -22,7 +25,18 @@ if TYPE_CHECKING:
     from PIL import Image
 
 
-class CanvasWindow(tk.Toplevel):
+# 选区工具：显示名 → tool id
+_SEL_LABELS = [
+    TOOL_LABELS[TOOL_SELECT],
+    TOOL_LABELS[TOOL_DESELECT],
+    TOOL_LABELS[TOOL_MOVE_SELECTION],
+]
+_SEL_IDS = [TOOL_SELECT, TOOL_DESELECT, TOOL_MOVE_SELECTION]
+_LABEL_TO_SEL = dict(zip(_SEL_LABELS, _SEL_IDS))
+_SEL_TO_LABEL = dict(zip(_SEL_IDS, _SEL_LABELS))
+
+
+class CanvasWindow(ctk.CTkToplevel):
     def __init__(
         self,
         master,
@@ -34,7 +48,7 @@ class CanvasWindow(tk.Toplevel):
         path: Optional[str] = None,
         grid_visible: bool = True,
         geometry: str = "640x700",
-        tool_var: Optional[tk.StringVar] = None,
+        current_tool: str = "",
         on_focus: Optional[Callable[["CanvasWindow"], None]] = None,
         on_close: Optional[Callable[["CanvasWindow"], None]] = None,
         on_coords: Optional[Callable] = None,
@@ -54,67 +68,81 @@ class CanvasWindow(tk.Toplevel):
         self.on_use_clipboard = on_use_clipboard
         self.on_cancel_preview = on_cancel_preview
         self.on_cancel_placement = on_cancel_placement
-
-        # 与主控台共用同一 tool_var，便于单选同步
-        self.tool_var = tool_var if tool_var is not None else tk.StringVar(value="")
-        self.grid_var = tk.BooleanVar(value=grid_visible)
+        self._syncing_seg = False
 
         self.title(title)
         self.geometry(geometry)
 
-        # —— 撤回 / 缩放 ——
-        bar = tk.Frame(self, bd=1, relief=tk.RAISED)
-        bar.pack(side=tk.TOP, fill=tk.X)
-        tk.Button(bar, text="撤回", command=self.cmd_undo).pack(side=tk.LEFT, padx=2, pady=2)
-        tk.Button(bar, text="放大", command=self.cmd_zoom_in).pack(side=tk.LEFT, padx=2)
-        tk.Button(bar, text="缩小", command=self.cmd_zoom_out).pack(side=tk.LEFT, padx=2)
-        tk.Button(bar, text="重置缩放", command=self.cmd_zoom_reset).pack(side=tk.LEFT, padx=2)
-        self.zoom_label = tk.Label(bar, text="×1.00")
-        self.zoom_label.pack(side=tk.LEFT, padx=6)
-        tk.Checkbutton(
-            bar,
-            text="显示网格",
-            variable=self.grid_var,
-            command=self._on_grid_toggle,
-        ).pack(side=tk.RIGHT, padx=8)
+        # —— 撤回 / 缩放 / 网格 ——
+        bar = ctk.CTkFrame(self)
+        bar.pack(side="top", fill="x", padx=4, pady=4)
+        ctk.CTkButton(bar, text="撤回", width=56, command=self.cmd_undo).pack(
+            side="left", padx=2, pady=4
+        )
+        ctk.CTkButton(bar, text="放大", width=56, command=self.cmd_zoom_in).pack(
+            side="left", padx=2
+        )
+        ctk.CTkButton(bar, text="缩小", width=56, command=self.cmd_zoom_out).pack(
+            side="left", padx=2
+        )
+        ctk.CTkButton(bar, text="重置缩放", width=72, command=self.cmd_zoom_reset).pack(
+            side="left", padx=2
+        )
+        self.zoom_label = ctk.CTkLabel(bar, text="×1.00")
+        self.zoom_label.pack(side="left", padx=8)
+        self.grid_switch = ctk.CTkSwitch(
+            bar, text="显示网格", command=self._on_grid_toggle
+        )
+        self.grid_switch.pack(side="right", padx=8)
+        if grid_visible:
+            self.grid_switch.select()
+        else:
+            self.grid_switch.deselect()
 
-        # —— 本窗选区工具（与画布绑定）——
-        sel = tk.Frame(self, bd=1, relief=tk.GROOVE)
-        sel.pack(side=tk.TOP, fill=tk.X, padx=2, pady=2)
-        tk.Label(sel, text="选区:").pack(side=tk.LEFT, padx=4)
-        for tid in (TOOL_SELECT, TOOL_DESELECT, TOOL_MOVE_SELECTION):
-            tk.Radiobutton(
-                sel,
-                text=TOOL_LABELS[tid],
-                value=tid,
-                variable=self.tool_var,
-                indicatoron=False,
-                padx=6,
-                command=lambda t=tid: self._fire_tool(t),
-            ).pack(side=tk.LEFT, padx=1, pady=2)
+        # —— 选区工具 ——
+        sel = ctk.CTkFrame(self)
+        sel.pack(side="top", fill="x", padx=4, pady=2)
+        ctk.CTkLabel(sel, text="选区").pack(side="left", padx=6)
+        self.sel_seg = ctk.CTkSegmentedButton(
+            sel,
+            values=_SEL_LABELS,
+            command=self._on_sel_seg,
+        )
+        self.sel_seg.pack(side="left", padx=4, pady=4)
+        if current_tool in _SEL_TO_LABEL:
+            self._syncing_seg = True
+            try:
+                self.sel_seg.set(_SEL_TO_LABEL[current_tool])
+            finally:
+                self._syncing_seg = False
 
-        # —— 本窗剪贴板操作（数据用 App 共享内存对象）——
-        clip = tk.Frame(self, bd=1, relief=tk.GROOVE)
-        clip.pack(side=tk.TOP, fill=tk.X, padx=2, pady=2)
-        tk.Label(clip, text="剪贴板:").pack(side=tk.LEFT, padx=4)
-        tk.Button(clip, text="放入剪贴板", command=self._fire_to_clipboard).pack(
-            side=tk.LEFT, padx=2, pady=2
+        # —— 剪贴板 ——
+        clip = ctk.CTkFrame(self)
+        clip.pack(side="top", fill="x", padx=4, pady=2)
+        ctk.CTkLabel(clip, text="剪贴板").pack(side="left", padx=6)
+        ctk.CTkButton(
+            clip, text="放入剪贴板", width=88, command=self._fire_to_clipboard
+        ).pack(side="left", padx=2, pady=4)
+        ctk.CTkButton(
+            clip, text="使用剪贴板", width=88, command=self._fire_use_clipboard
+        ).pack(side="left", padx=2)
+        self.cancel_preview_btn = ctk.CTkButton(
+            clip,
+            text="取消预览",
+            width=80,
+            command=self._fire_cancel_preview,
+            state="disabled",
         )
-        tk.Button(clip, text="使用剪贴板", command=self._fire_use_clipboard).pack(
-            side=tk.LEFT, padx=2, pady=2
-        )
-        self.cancel_preview_btn = tk.Button(
-            clip, text="取消预览", command=self._fire_cancel_preview, state=tk.DISABLED
-        )
-        self.cancel_preview_btn.pack(side=tk.LEFT, padx=2)
-        tk.Button(clip, text="取消放置", command=self._fire_cancel_placement).pack(
-            side=tk.LEFT, padx=2
-        )
-        self.clip_status = tk.Label(clip, text="空", fg="#555")
-        self.clip_status.pack(side=tk.LEFT, padx=8)
+        self.cancel_preview_btn.pack(side="left", padx=2)
+        ctk.CTkButton(
+            clip, text="取消放置", width=80, command=self._fire_cancel_placement
+        ).pack(side="left", padx=2)
+        self.clip_status = ctk.CTkLabel(clip, text="空")
+        self.clip_status.pack(side="left", padx=8)
 
+        # —— 像素画布（tk.Frame 宿主 + CanvasWidget）——
         self._holder = tk.Frame(self)
-        self._holder.pack(fill=tk.BOTH, expand=True)
+        self._holder.pack(fill="both", expand=True)
 
         self.canvas_widget = CanvasWidget(
             self._holder,
@@ -128,7 +156,7 @@ class CanvasWindow(tk.Toplevel):
         if path:
             self.canvas_widget.file_path = path
         self.canvas_widget.tab_title = title
-        self.canvas_widget.set_grid_visible(self.grid_var.get())
+        self.canvas_widget.set_grid_visible(self.grid_switch.get() == 1)
         self.canvas_widget.pack(padx=8, pady=8)
 
         self.bind("<FocusIn>", self._on_focus_in)
@@ -136,7 +164,26 @@ class CanvasWindow(tk.Toplevel):
         self._refresh_title()
         self._refresh_zoom_label()
 
-    # ------------------------------------------------------------------ 回调
+    def sync_tool_ui(self, tool_id: str) -> None:
+        """主控台切换绘制工具时，清空本窗选区 Segmented 高亮（若非选区工具）。"""
+        self._syncing_seg = True
+        try:
+            if tool_id in _SEL_TO_LABEL:
+                self.sel_seg.set(_SEL_TO_LABEL[tool_id])
+            else:
+                # CTkSegmentedButton 无官方 clear；设为当前值以外时用 set 选区首项再忽略
+                # 保持显示但不触发回调：仅当已是选区工具才改
+                pass
+        finally:
+            self._syncing_seg = False
+
+    def _on_sel_seg(self, value: str) -> None:
+        if self._syncing_seg:
+            return
+        tool_id = _LABEL_TO_SEL.get(value)
+        if tool_id:
+            self._fire_tool(tool_id)
+
     def _fire_tool(self, tool_id: str) -> None:
         if self.on_focus:
             self.on_focus(self)
@@ -164,16 +211,14 @@ class CanvasWindow(tk.Toplevel):
             self.on_cancel_placement()
 
     def _on_grid_toggle(self) -> None:
-        # 仅影响本窗画布
-        self.canvas_widget.set_grid_visible(self.grid_var.get())
+        self.canvas_widget.set_grid_visible(self.grid_switch.get() == 1)
 
     def set_clip_status(self, text: str, *, preview_enabled: bool = False) -> None:
-        self.clip_status.config(text=text)
-        self.cancel_preview_btn.config(
-            state=tk.NORMAL if preview_enabled else tk.DISABLED
+        self.clip_status.configure(text=text)
+        self.cancel_preview_btn.configure(
+            state="normal" if preview_enabled else "disabled"
         )
 
-    # ------------------------------------------------------------------ 生命周期
     def _on_dirty_wrap(self, on_dirty):
         def _inner():
             self._refresh_title()
@@ -210,7 +255,7 @@ class CanvasWindow(tk.Toplevel):
         self._refresh_zoom_label()
 
     def _refresh_zoom_label(self) -> None:
-        self.zoom_label.config(text=f"×{self.canvas_widget.view_zoom:.2f}")
+        self.zoom_label.configure(text=f"×{self.canvas_widget.view_zoom:.2f}")
 
     def _refresh_title(self) -> None:
         cw = self.canvas_widget

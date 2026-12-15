@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-主控台：绘制工具、调色板、新建尺寸。
-画布窗口自带：选区工具、剪贴板按钮、网格开关（剪贴板内存对象全局共享）。
+主控台（CustomTkinter）：绘制工具、调色板、新建尺寸、深色模式。
+菜单栏 / 右键菜单仍用 tk.Menu。
+画布窗口自带选区与剪贴板按钮；剪贴板内存对象全局共享。
 """
 
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog
 from typing import List, Optional, Tuple
+
+import customtkinter as ctk
 
 from canvas_window import CanvasWindow
 from constants import (
@@ -30,23 +33,36 @@ from image_io import (
 )
 from palette import PalettePanel
 from paste_preview import PastePreviewWindow, build_paste_result
+from pd_config import save_config_value
 from selection import SelectionClipboard
+from theme import init_appearance, set_dark_mode
 from tools import ToolController
 
 
-class TextureEditorApp(tk.Tk):
+_DRAW_IDS = [TOOL_BRUSH, TOOL_ERASER, TOOL_PICKER, TOOL_BUCKET]
+_DRAW_LABELS = [TOOL_LABELS[t] for t in _DRAW_IDS]
+_LABEL_TO_DRAW = dict(zip(_DRAW_LABELS, _DRAW_IDS))
+_DRAW_TO_LABEL = dict(zip(_DRAW_IDS, _DRAW_LABELS))
+
+
+class TextureEditorApp(ctk.CTk):
     def __init__(self, app_config: Optional[dict] = None) -> None:
+        dark = bool((app_config or {}).get("dark_mode", False))
+        init_appearance(dark)
         super().__init__()
+
         self.app_config = app_config or {}
         self.title(f"{APP_TITLE} — 主控台")
         self.geometry(str(self.app_config.get("console_geometry", "420x640")))
         self.minsize(360, 480)
         self._default_grid = bool(self.app_config.get("default_grid", True))
         self._canvas_geometry = str(self.app_config.get("canvas_geometry", "640x700"))
+        self.dark_var = tk.BooleanVar(value=dark)
+        self._current_tool = TOOL_BRUSH
+        self._syncing_draw_seg = False
 
         self.clipboard = SelectionClipboard()
         self._placement_mode = False
-        # 锁定预览：冻结位置，停止跟随鼠标，直到「取消预览」恢复移动
         self._placement_locked = False
         self._locked_cw = None
         self._locked_anchor: Optional[Tuple[int, int]] = None
@@ -54,7 +70,6 @@ class TextureEditorApp(tk.Tk):
         self._win_counter = 0
         self._windows: List[CanvasWindow] = []
         self.active_window: Optional[CanvasWindow] = None
-        self.tool_var = tk.StringVar(value=TOOL_BRUSH)
         self._window_offset = 0
 
         self._build_menu()
@@ -71,9 +86,11 @@ class TextureEditorApp(tk.Tk):
 
         self.new_canvas_window(16, 16)
         self.bind("<Escape>", lambda e: self._on_escape())
+        self.apply_dark_mode(dark)
 
     # ================================================================== UI
     def _build_menu(self) -> None:
+        # 按方案保留 tk.Menu
         menubar = tk.Menu(self)
 
         file_m = tk.Menu(menubar, tearoff=0)
@@ -94,72 +111,113 @@ class TextureEditorApp(tk.Tk):
         edit_m.add_command(label="取消放置", command=self.cmd_cancel_placement)
         menubar.add_cascade(label="编辑", menu=edit_m)
 
-        self.config(menu=menubar)
+        view_m = tk.Menu(menubar, tearoff=0)
+        view_m.add_checkbutton(
+            label="深色模式（摸鱼）",
+            variable=self.dark_var,
+            command=self._on_menu_dark,
+        )
+        menubar.add_cascade(label="视图", menu=view_m)
+
+        self.configure(menu=menubar)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_toolbar(self) -> None:
-        bar = tk.Frame(self, bd=1, relief=tk.RAISED)
-        bar.pack(side=tk.TOP, fill=tk.X)
+        bar = ctk.CTkFrame(self)
+        bar.pack(side="top", fill="x", padx=6, pady=6)
 
-        tk.Label(bar, text="绘制工具（全局）").pack(anchor=tk.W, padx=4)
-        # 选区工具已放到各画布窗口
-        tools_order = [TOOL_BRUSH, TOOL_ERASER, TOOL_PICKER, TOOL_BUCKET]
-        for tid in tools_order:
-            tk.Radiobutton(
-                bar,
-                text=TOOL_LABELS[tid],
-                value=tid,
-                variable=self.tool_var,
-                indicatoron=False,
-                padx=4,
-                command=self._on_tool_changed,
-            ).pack(fill=tk.X, padx=4, pady=1)
-
-        ttk.Separator(self, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=4)
-
-        size_bar = tk.Frame(self)
-        size_bar.pack(fill=tk.X, padx=4)
-        tk.Label(size_bar, text="新建尺寸").pack(anchor=tk.W)
-        row = tk.Frame(size_bar)
-        row.pack(fill=tk.X)
-        for s in PRESET_SIZES:
-            tk.Button(
-                row, text=f"{s}×{s}", command=lambda n=s: self.new_canvas_window(n, n)
-            ).pack(side=tk.LEFT, padx=1, pady=2)
-        tk.Button(size_bar, text="自由尺寸…", command=self.cmd_new_custom).pack(
-            fill=tk.X, pady=2
+        ctk.CTkLabel(bar, text="绘制工具（全局）").pack(anchor="w", padx=4, pady=(4, 2))
+        self.draw_seg = ctk.CTkSegmentedButton(
+            bar,
+            values=_DRAW_LABELS,
+            command=self._on_draw_seg,
         )
+        self.draw_seg.set(_DRAW_TO_LABEL[TOOL_BRUSH])
+        self.draw_seg.pack(fill="x", padx=4, pady=4)
+
+        size_bar = ctk.CTkFrame(self)
+        size_bar.pack(fill="x", padx=6, pady=4)
+        ctk.CTkLabel(size_bar, text="新建尺寸").pack(anchor="w", padx=4)
+        row = ctk.CTkFrame(size_bar, fg_color="transparent")
+        row.pack(fill="x", padx=4, pady=2)
+        for s in PRESET_SIZES:
+            ctk.CTkButton(
+                row,
+                text=f"{s}×{s}",
+                width=56,
+                command=lambda n=s: self.new_canvas_window(n, n),
+            ).pack(side="left", padx=2)
+        ctk.CTkButton(
+            size_bar, text="自由尺寸…", command=self.cmd_new_custom
+        ).pack(fill="x", padx=4, pady=4)
+
+        self.dark_switch = ctk.CTkSwitch(
+            size_bar, text="深色模式", command=self._on_switch_dark
+        )
+        self.dark_switch.pack(anchor="w", padx=4, pady=6)
+        if self.dark_var.get():
+            self.dark_switch.select()
+        else:
+            self.dark_switch.deselect()
 
     def _build_body(self) -> None:
-        body = tk.Frame(self, padx=6, pady=4)
-        body.pack(fill=tk.BOTH, expand=True)
+        body = ctk.CTkFrame(self)
+        body.pack(fill="both", expand=True, padx=6, pady=4)
 
         self.palette = PalettePanel(body)
-        self.palette.pack(anchor=tk.N, fill=tk.X)
+        self.palette.pack(anchor="n", fill="x", padx=4, pady=4)
 
-        tip = tk.Label(
+        self.tip_label = ctk.CTkLabel(
             body,
             text="选区 / 剪贴板 / 网格：请在各画布窗口操作\n（剪贴板数据全局共享）",
-            justify=tk.LEFT,
-            fg="#444",
+            justify="left",
+            anchor="w",
         )
-        tip.pack(anchor=tk.W, pady=8)
+        self.tip_label.pack(anchor="w", padx=4, pady=8)
 
-        self.clip_status = tk.Label(body, text="共享剪贴板: 空", anchor=tk.W, fg="#555")
-        self.clip_status.pack(fill=tk.X, pady=2)
+        self.clip_status = ctk.CTkLabel(
+            body, text="共享剪贴板: 空", anchor="w"
+        )
+        self.clip_status.pack(fill="x", padx=4, pady=2)
 
-        tk.Button(body, text="清空活动画布", command=self.cmd_clear).pack(
-            fill=tk.X, pady=4
+        ctk.CTkButton(body, text="清空活动画布", command=self.cmd_clear).pack(
+            fill="x", padx=4, pady=8
         )
 
     def _build_statusbar(self) -> None:
-        self.status = tk.Label(self, text="就绪", anchor=tk.W, bd=1, relief=tk.SUNKEN)
-        self.status.pack(side=tk.BOTTOM, fill=tk.X)
+        self.status = ctk.CTkLabel(self, text="就绪", anchor="w")
+        self.status.pack(side="bottom", fill="x", padx=6, pady=4)
 
     def _bind_shortcuts(self) -> None:
         self.bind("<Control-n>", lambda e: self.cmd_new())
         self.bind("<Control-o>", lambda e: self.cmd_open())
         self.bind("<Control-s>", lambda e: self.cmd_save())
+
+    # ================================================================== 工具
+    def _on_draw_seg(self, value: str) -> None:
+        if self._syncing_draw_seg:
+            return
+        tool_id = _LABEL_TO_DRAW.get(value)
+        if tool_id:
+            self._set_tool(tool_id)
+
+    def _set_tool(self, tool_id: str) -> None:
+        self._current_tool = tool_id
+        self.tools.set_tool(tool_id)
+        if tool_id in _DRAW_TO_LABEL:
+            self._syncing_draw_seg = True
+            try:
+                self.draw_seg.set(_DRAW_TO_LABEL[tool_id])
+            finally:
+                self._syncing_draw_seg = False
+        for win in self._windows:
+            win.sync_tool_ui(tool_id)
+        if self._placement_mode:
+            self.cmd_cancel_placement()
+
+    def _on_window_tool(self, win: CanvasWindow, tool_id: str) -> None:
+        self._set_active(win)
+        self._set_tool(tool_id)
 
     # ================================================================== 窗口
     def new_canvas_window(
@@ -182,7 +240,7 @@ class TextureEditorApp(tk.Tk):
             path=path,
             grid_visible=self._default_grid,
             geometry=self._canvas_geometry,
-            tool_var=self.tool_var,
+            current_tool=self._current_tool,
             on_focus=self._set_active,
             on_close=self._close_window,
             on_coords=self._update_coords,
@@ -193,7 +251,6 @@ class TextureEditorApp(tk.Tk):
             on_cancel_preview=self.cmd_cancel_preview,
             on_cancel_placement=self.cmd_cancel_placement,
         )
-        # 错开位置方便并排对比
         ox = 40 + (self._window_offset % 8) * 28
         oy = 40 + (self._window_offset % 8) * 28
         self._window_offset += 1
@@ -206,7 +263,7 @@ class TextureEditorApp(tk.Tk):
         )
         self._windows.append(win)
         self._set_active(win)
-        self._on_tool_changed()
+        self._set_tool(self._current_tool)
         self._update_clip_status()
         return win
 
@@ -256,7 +313,7 @@ class TextureEditorApp(tk.Tk):
             self._update_status(base + f"像素坐标: ({pixel[0]}, {pixel[1]})" + extra)
 
     def _update_status(self, text: str) -> None:
-        self.status.config(text=text)
+        self.status.configure(text=text)
 
     def _update_clip_status(self) -> None:
         if not self.clipboard.has_content:
@@ -270,39 +327,26 @@ class TextureEditorApp(tk.Tk):
             else:
                 mode = "就绪"
             text = f"{w}×{h}  ({mode})"
-        self.clip_status.config(text=f"共享剪贴板: {text}")
+        self.clip_status.configure(text=f"共享剪贴板: {text}")
         preview_on = self._placement_locked
         for win in self._windows:
             win.set_clip_status(text, preview_enabled=preview_on)
 
-    def _on_tool_changed(self) -> None:
-        self.tools.set_tool(self.tool_var.get())
-        if self._placement_mode:
-            self.cmd_cancel_placement()
-
-    def _on_window_tool(self, win: CanvasWindow, tool_id: str) -> None:
-        """画布窗口上的选区工具：切到该窗并设置全局工具。"""
-        self._set_active(win)
-        self.tool_var.set(tool_id)
-        self._on_tool_changed()
-
-    # ================================================================== 剪贴板放置
+    # ================================================================== 剪贴板
     def _on_canvas_motion_placement(self, cw, event) -> None:
         if not self._placement_mode or not self.clipboard.has_content:
             return
-        # 锁定预览时不再跟随鼠标
         if self._placement_locked:
             return
         patch = self.clipboard.get_image()
         if patch is None:
             return
         ax, ay = cw.event_to_pixel_unclamped(event)
-        # outline=True：每个非透明像素套边框
         cw.set_drag_preview(patch, (ax, ay), outline=True)
         cw.notify_coords(cw.event_to_pixel(event, clamp=True))
 
     def _on_canvas_right_menu(self, cw, event) -> None:
-        """右键弹出：预览 / 粘贴 / 取消。"""
+        """右键仍用 tk.Menu。"""
         if not self._placement_mode:
             return
         if not self.clipboard.has_content:
@@ -310,13 +354,11 @@ class TextureEditorApp(tk.Tk):
             return
 
         if self._placement_locked:
-            # 预览中右键仍可粘贴/取消预览/取消放置
             anchor = self._locked_anchor or cw.event_to_pixel_unclamped(event)
             target_cw = self._locked_cw or cw
         else:
             anchor = cw.event_to_pixel_unclamped(event)
             target_cw = cw
-            # 先把预览钉在当前鼠标位置，菜单点选时位置不变
             patch = self.clipboard.get_image()
             if patch is not None:
                 cw.set_drag_preview(patch, anchor, outline=True)
@@ -340,23 +382,17 @@ class TextureEditorApp(tk.Tk):
             menu.grab_release()
 
     def _open_paste_preview(self, cw, anchor: Tuple[int, int]) -> None:
-        """
-        弹出预览窗口：显示目标画布在当前位置粘贴后的合成结果。
-        预览期间暂停跟随移动；取消预览后恢复。
-        """
         if not self.clipboard.has_content:
             return
         patch = self.clipboard.get_image()
         if patch is None:
             return
-        # 先关掉旧预览窗
         self._destroy_preview_win(silent=True)
 
         result = build_paste_result(cw.image, patch, anchor)
         self._placement_locked = True
         self._locked_cw = cw
         self._locked_anchor = anchor
-        # 源画布上钉住幽灵位置，方便对照
         for win in self._windows:
             if win.canvas_widget is cw:
                 win.canvas_widget.set_drag_preview(patch, anchor, outline=True)
@@ -379,7 +415,6 @@ class TextureEditorApp(tk.Tk):
         self._preview_win = None
         if win is not None:
             try:
-                # 避免关闭时再次回调 cmd_cancel_preview 造成重入
                 win.on_cancel = None
                 if win.winfo_exists():
                     win.destroy()
@@ -387,7 +422,6 @@ class TextureEditorApp(tk.Tk):
                 pass
 
     def cmd_cancel_preview(self) -> None:
-        """取消预览：关闭预览窗，恢复剪贴板跟随移动。"""
         if not self._placement_locked and self._preview_win is None:
             return
         self._destroy_preview_win(silent=True)
@@ -407,15 +441,8 @@ class TextureEditorApp(tk.Tk):
         patch = self.clipboard.get_image()
         if patch is None:
             return
-        need = self.clipboard.needed_size(anchor)
-        assert need is not None
-        need_w, need_h = need
-        # 负锚点：需要先扩展没有意义（向右下扩展），钳到 0
         ax = max(0, anchor[0])
         ay = max(0, anchor[1])
-        if anchor[0] < 0 or anchor[1] < 0:
-            # 左/上越界：无法向左上拓展，裁切放置
-            ax, ay = max(0, anchor[0]), max(0, anchor[1])
 
         overflows = (
             ax + patch.width > cw.image.width or ay + patch.height > cw.image.height
@@ -442,7 +469,6 @@ class TextureEditorApp(tk.Tk):
                     f"需要 {new_w}×{new_h}，超过上限 {MAX_CANVAS_SIZE}。",
                     parent=self,
                 )
-                # 撤回刚才的 push：弹出刚压入的当前帧等于还原前，再丢掉——简化为再 paste 裁切
                 cw.undo_stack.pop()
                 return
             if not cw.expand_canvas(new_w, new_h):
@@ -454,13 +480,11 @@ class TextureEditorApp(tk.Tk):
         cw.mark_dirty()
         cw.set_drag_preview(None, None)
         cw.refresh()
-        # 同步窗口标题
         for win in self._windows:
             if win.canvas_widget is cw:
                 win._refresh_title()
                 break
         self._update_status(f"已放置剪贴板于 ({ax}, {ay})")
-        # 放置后保持剪贴板内容，退出放置模式
         self._destroy_preview_win(silent=True)
         self._placement_mode = False
         self._placement_locked = False
@@ -596,7 +620,6 @@ class TextureEditorApp(tk.Tk):
             self.active_window._refresh_title()
 
     def cmd_to_clipboard(self, win: Optional[CanvasWindow] = None) -> None:
-        """从指定画布窗口（或活动窗）选区写入共享剪贴板。"""
         if win is not None:
             self._set_active(win)
             cw = win.canvas_widget
@@ -619,7 +642,6 @@ class TextureEditorApp(tk.Tk):
             self._update_clip_status()
 
     def cmd_use_clipboard(self, win: Optional[CanvasWindow] = None) -> None:
-        """进入使用共享剪贴板模式（可从任意画布窗口发起）。"""
         if win is not None:
             self._set_active(win)
             parent = win
@@ -651,6 +673,29 @@ class TextureEditorApp(tk.Tk):
         self._clear_all_previews()
         self._update_clip_status()
         self._update_status("已取消放置")
+
+    def _on_menu_dark(self) -> None:
+        dark = bool(self.dark_var.get())
+        if dark:
+            self.dark_switch.select()
+        else:
+            self.dark_switch.deselect()
+        self.cmd_toggle_dark()
+
+    def _on_switch_dark(self) -> None:
+        dark = self.dark_switch.get() == 1
+        self.dark_var.set(dark)
+        self.cmd_toggle_dark()
+
+    def cmd_toggle_dark(self) -> None:
+        dark = bool(self.dark_var.get())
+        self.apply_dark_mode(dark)
+        save_config_value("dark_mode", dark)
+        self.app_config["dark_mode"] = dark
+        self._update_status("深色模式已开启" if dark else "已恢复浅色模式")
+
+    def apply_dark_mode(self, dark: bool) -> None:
+        set_dark_mode(dark)
 
     def _on_close(self) -> None:
         dirty = [w for w in self._windows if w.canvas_widget.dirty]
