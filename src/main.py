@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 MC 像素材质编辑器入口。
-打包后为单文件 exe；可选配置读取 exe 同目录 ./pd_config.json。
+打包后为单文件 exe；配置读取 exe 旁 ./pd_configs/（开发为入口脚本旁）。
 """
 
 # 必须先加载配置再 import app，否则 constants 的 from-import 会拿到旧值

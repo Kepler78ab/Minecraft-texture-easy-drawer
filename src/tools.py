@@ -55,6 +55,12 @@ class ToolController:
         self._move_origin: Optional[Pixel] = None
         self._move_grab: Optional[Pixel] = None
         self._move_start_sel: Optional[Set[Pixel]] = None
+        # 2026-12-15 cursor edit: 指针在画布上门控滚轮；右键拖平移 / 短按菜单分流
+        self._pointer_on_canvas = False
+        self._pan_active = False
+        self._pan_moved = False
+        self._pan_start: Optional[Tuple[int, int]] = None
+        self._pan_threshold = 5
 
     def set_tool(self, tool: str) -> None:
         self._reset_move()
@@ -78,7 +84,7 @@ class ToolController:
         """
         绑定到 CanvasWidget。
         on_motion_extra(cw, event)：剪贴板预览等额外处理。
-        on_right_press(cw, event)：右键放置剪贴板。
+        on_right_press(cw, event)：右键短按（放置模式菜单）；右键拖由本类做平移。
         """
         c = canvas_widget.canvas
 
@@ -103,17 +109,52 @@ class ToolController:
             if on_motion_extra is not None:
                 on_motion_extra(w, e)
 
-        def _right(e, w=canvas_widget):
-            if on_right_press is not None:
+        def _right_press(e, w=canvas_widget):
+            self._pan_active = True
+            self._pan_moved = False
+            self._pan_start = (e.x, e.y)
+            w.pan_grab()
+
+        def _right_drag(e, w=canvas_widget):
+            if not self._pan_active or self._pan_start is None:
+                return
+            dx = e.x - self._pan_start[0]
+            dy = e.y - self._pan_start[1]
+            if not self._pan_moved and (abs(dx) >= self._pan_threshold or abs(dy) >= self._pan_threshold):
+                self._pan_moved = True
+                w.canvas.configure(cursor="fleur")
+            if self._pan_moved:
+                w.pan_drag(dx, dy)
+
+        def _right_release(e, w=canvas_widget):
+            was_pan = self._pan_moved
+            self._pan_active = False
+            self._pan_start = None
+            self._pan_moved = False
+            w.canvas.configure(cursor="crosshair")
+            if was_pan:
+                return
+            # 短按：仅放置模式交给 App 弹菜单
+            if on_right_press is not None and self.is_placement_mode():
                 on_right_press(w, e)
+
+        def _enter(_e, w=canvas_widget):
+            self._pointer_on_canvas = True
+
+        def _leave(e, w=canvas_widget):
+            self._pointer_on_canvas = False
+            self._on_leave(w)
 
         c.bind("<ButtonPress-1>", _press)
         c.bind("<B1-Motion>", _drag)
         c.bind("<ButtonRelease-1>", _release)
         c.bind("<Motion>", _motion)
-        c.bind("<Leave>", lambda e, w=canvas_widget: self._on_leave(w))
-        c.bind("<ButtonPress-3>", _right)
-        # 滚轮视觉缩放（绑在该画布上，非全局热键）
+        c.bind("<Enter>", _enter)
+        c.bind("<Leave>", _leave)
+        c.bind("<ButtonPress-3>", _right_press)
+        c.bind("<B3-Motion>", _right_drag)
+        c.bind("<ButtonRelease-3>", _right_release)
+        # 滚轮视觉缩放（仅指针在该画布上；光标锚定）
         c.bind("<MouseWheel>", lambda e, w=canvas_widget: self._on_wheel(w, e))
 
     def _on_leave(self, cw) -> None:
@@ -122,11 +163,9 @@ class ToolController:
             cw.set_drag_preview(None, None)
 
     def _on_wheel(self, cw, event) -> None:
-        if event.delta > 0:
-            cw.zoom_in()
-        else:
-            cw.zoom_out()
-
+        if not self._pointer_on_canvas:
+            return
+        cw.zoom_at(event.x, event.y, zoom_in=event.delta > 0)
     # ------------------------------------------------------------------ 事件
     def on_motion(self, cw, event) -> None:
         pixel = cw.event_to_pixel(event)

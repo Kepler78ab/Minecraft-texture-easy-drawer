@@ -20,6 +20,7 @@ from constants import (
     TOOL_MOVE_SELECTION,
     TOOL_SELECT,
 )
+from theme import Theme, apply_tk_chrome, get_theme
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -157,12 +158,28 @@ class CanvasWindow(ctk.CTkToplevel):
             self.canvas_widget.file_path = path
         self.canvas_widget.tab_title = title
         self.canvas_widget.set_grid_visible(self.grid_switch.get() == 1)
-        self.canvas_widget.pack(padx=8, pady=8)
+        # 2026-12-15 cursor edit: 画布填满宿主以便视口平移；宿主随主题刷色
+        self.canvas_widget.pack(fill="both", expand=True, padx=8, pady=8)
 
         self.bind("<FocusIn>", self._on_focus_in)
         self.protocol("WM_DELETE_WINDOW", self._on_user_close)
         self._refresh_title()
         self._refresh_zoom_label()
+        try:
+            appearance = str(ctk.get_appearance_mode())
+            theme_id = "dark" if appearance.lower() == "dark" else "light"
+        except Exception:
+            theme_id = "light"
+        self.apply_chrome(get_theme(theme_id))
+
+    def apply_chrome(self, theme_or_dark=False) -> None:
+        """非像素 tk 宿主随主题刷新底色。"""
+        if isinstance(theme_or_dark, Theme):
+            theme = theme_or_dark
+        else:
+            theme = get_theme("dark" if theme_or_dark else "light")
+        apply_tk_chrome(self._holder, theme=theme)
+        self.canvas_widget.apply_chrome(theme)
 
     def sync_tool_ui(self, tool_id: str) -> None:
         """主控台切换绘制工具时，清空本窗选区 Segmented 高亮（若非选区工具）。"""

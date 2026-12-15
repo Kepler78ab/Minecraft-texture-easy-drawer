@@ -77,6 +77,12 @@ class CanvasWidget(tk.Frame):
         self._preview_banner = False
         # 笔画级撤回：一次按下拖拽只 push 一次
         self._stroke_pushed = False
+        # 2026-12-15 cursor edit: 手动画布偏移代替 scan 滚动，避免 refresh 把视口打回原点
+        self._chrome_dark = False
+        self._view_ox = 0.0
+        self._view_oy = 0.0
+        self._pan_grab_ox = 0.0
+        self._pan_grab_oy = 0.0
 
         self.canvas = tk.Canvas(
             self,
@@ -123,6 +129,57 @@ class CanvasWidget(tk.Frame):
 
     def zoom_reset(self) -> None:
         self.set_view_zoom(1.0)
+
+    def zoom_at(self, event_x: int, event_y: int, *, zoom_in: bool) -> None:
+        """
+        以视口坐标 (event_x, event_y) 为锚点缩放：
+        缩放前后该点下的贴图内容尽量仍停在指针下（保留平移偏移）。
+        """
+        old_ps = self.pixel_size
+        if old_ps <= 0:
+            return
+        # 指针下相对贴图 NW 的显示坐标（不用 canvas scroll，避免 refresh 重置）
+        content_x = float(event_x) - self._view_ox
+        content_y = float(event_y) - self._view_oy
+        factor = self.view_zoom * (VIEW_ZOOM_STEP if zoom_in else (1.0 / VIEW_ZOOM_STEP))
+        new_zoom = max(MIN_VIEW_ZOOM, min(MAX_VIEW_ZOOM, factor))
+        if abs(new_zoom - self.view_zoom) < 1e-12:
+            return
+        self.view_zoom = new_zoom
+        new_ps = self.pixel_size
+        scale = new_ps / float(old_ps)
+        self._view_ox = float(event_x) - content_x * scale
+        self._view_oy = float(event_y) - content_y * scale
+        self.refresh()
+        if self.on_view_zoom:
+            self.on_view_zoom(self.view_zoom)
+
+    def pan_grab(self) -> None:
+        """右键拖平移开始：记下当前偏移。"""
+        self._pan_grab_ox = self._view_ox
+        self._pan_grab_oy = self._view_oy
+
+    def pan_drag(self, dx: int, dy: int) -> None:
+        """相对 pan_grab 时的指针位移更新贴图偏移。"""
+        self._view_ox = self._pan_grab_ox + float(dx)
+        self._view_oy = self._pan_grab_oy + float(dy)
+        self._sync_view_items()
+
+    def _sync_view_items(self) -> None:
+        """只移动已有 Canvas 项，不重绘像素（平移用）。"""
+        if self._image_id is not None:
+            self.canvas.coords(self._image_id, self._view_ox, self._view_oy)
+
+    def apply_chrome(self, theme_or_dark=False) -> None:
+        """刷 Frame / Canvas 宿主底色（像素内容区仍由棋盘格绘制）。"""
+        from theme import BUILTIN_THEMES, Theme, apply_tk_chrome
+
+        if isinstance(theme_or_dark, Theme):
+            theme = theme_or_dark
+        else:
+            theme = BUILTIN_THEMES["dark" if theme_or_dark else "light"]
+        self._chrome_dark = theme.appearance == "Dark"
+        apply_tk_chrome(self, self.canvas, theme=theme)
 
     def begin_stroke(self) -> None:
         """一次笔画/操作开始前调用：只 push 一次。"""
@@ -198,12 +255,12 @@ class CanvasWidget(tk.Frame):
     # ------------------------------------------------------------------ 坐标
     def event_to_pixel(self, event, *, clamp: bool = False) -> Optional[Pixel]:
         """
-        画布坐标 → 逻辑像素。
+        视口坐标 → 逻辑像素（计入平移偏移）。
         clamp=True 时越界钳到边缘（剪贴板预览跟随时用）。
         """
         ps = self.pixel_size
-        x = int(self.canvas.canvasx(event.x)) // ps
-        y = int(self.canvas.canvasy(event.y)) // ps
+        x = int((event.x - self._view_ox) // ps)
+        y = int((event.y - self._view_oy) // ps)
         w, h = self.image.size
         if clamp:
             x = max(0, min(w - 1, x)) if w > 0 else 0
@@ -216,8 +273,8 @@ class CanvasWidget(tk.Frame):
     def event_to_pixel_unclamped(self, event) -> Pixel:
         """允许落在画布外的逻辑坐标（用于判断粘贴越界）。"""
         ps = self.pixel_size
-        x = int(self.canvas.canvasx(event.x)) // ps
-        y = int(self.canvas.canvasy(event.y)) // ps
+        x = int((event.x - self._view_ox) // ps)
+        y = int((event.y - self._view_oy) // ps)
         return x, y
 
     def notify_coords(self, pixel: Optional[Pixel]) -> None:
@@ -298,26 +355,35 @@ class CanvasWidget(tk.Frame):
             display = self._draw_preview_pixel_outlines(display, w, h, ps)
 
         self._photo = ImageTk.PhotoImage(display)
-        self.canvas.config(width=disp_w, height=disp_h, scrollregion=(0, 0, disp_w, disp_h))
+        # 不用 scrollregion/scan：贴图放在 _view_ox/_view_oy，缩放不会弹回原点
+        self.canvas.config(scrollregion="")
+        ox, oy = self._view_ox, self._view_oy
         if self._image_id is None:
-            self._image_id = self.canvas.create_image(0, 0, anchor=tk.NW, image=self._photo)
+            self._image_id = self.canvas.create_image(
+                ox, oy, anchor=tk.NW, image=self._photo
+            )
         else:
             self.canvas.itemconfig(self._image_id, image=self._photo)
+            self.canvas.coords(self._image_id, ox, oy)
 
-        # 「预览中」横幅（Canvas 文字层，不写进图像）
+        # 「预览中」横幅钉在视口顶部（不随贴图平移）
         self.canvas.delete("preview_banner")
         if self._preview_banner:
+            try:
+                vw = max(int(self.canvas.winfo_width()), disp_w)
+            except tk.TclError:
+                vw = disp_w
             self.canvas.create_rectangle(
                 0,
                 0,
-                disp_w,
+                vw,
                 28,
                 fill="#222222",
                 outline="",
                 tags="preview_banner",
             )
             self.canvas.create_text(
-                disp_w // 2,
+                vw // 2,
                 14,
                 text="预览中",
                 fill="#FFEE55",

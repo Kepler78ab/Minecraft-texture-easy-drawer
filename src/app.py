@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-主控台（CustomTkinter）：绘制工具、调色板、新建尺寸、深色模式。
+主控台（CustomTkinter）：绘制工具、调色板、新建尺寸、主题下拉。
 菜单栏 / 右键菜单仍用 tk.Menu。
 画布窗口自带选区与剪贴板按钮；剪贴板内存对象全局共享。
 """
@@ -35,7 +35,17 @@ from palette import PalettePanel
 from paste_preview import PastePreviewWindow, build_paste_result
 from pd_config import save_config_value
 from selection import SelectionClipboard
-from theme import init_appearance, set_dark_mode
+from theme import (
+    SaveThemeDialog,
+    Theme,
+    apply_theme_appearance,
+    delete_custom_theme,
+    get_theme,
+    init_appearance,
+    list_themes,
+    theme_by_name,
+    theme_display_names,
+)
 from tools import ToolController
 
 
@@ -47,19 +57,23 @@ _DRAW_TO_LABEL = dict(zip(_DRAW_IDS, _DRAW_LABELS))
 
 class TextureEditorApp(ctk.CTk):
     def __init__(self, app_config: Optional[dict] = None) -> None:
-        dark = bool((app_config or {}).get("dark_mode", False))
-        init_appearance(dark)
+        self.app_config = app_config or {}
+        # 2026-12-15 cursor edit: active_theme 替代 dark_mode；启动不自动开画布
+        theme_id = str(self.app_config.get("active_theme") or "light")
+        if "active_theme" not in self.app_config and self.app_config.get("dark_mode"):
+            theme_id = "dark"
+        self._theme: Theme = get_theme(theme_id)
+        init_appearance(self._theme)
         super().__init__()
 
-        self.app_config = app_config or {}
         self.title(f"{APP_TITLE} — 主控台")
         self.geometry(str(self.app_config.get("console_geometry", "420x640")))
         self.minsize(360, 480)
         self._default_grid = bool(self.app_config.get("default_grid", True))
         self._canvas_geometry = str(self.app_config.get("canvas_geometry", "640x700"))
-        self.dark_var = tk.BooleanVar(value=dark)
         self._current_tool = TOOL_BRUSH
         self._syncing_draw_seg = False
+        self._syncing_theme = False
 
         self.clipboard = SelectionClipboard()
         self._placement_mode = False
@@ -84,9 +98,9 @@ class TextureEditorApp(ctk.CTk):
             is_placement_mode=lambda: self._placement_mode,
         )
 
-        self.new_canvas_window(16, 16)
         self.bind("<Escape>", lambda e: self._on_escape())
-        self.apply_dark_mode(dark)
+        self.apply_theme(self._theme, persist=False)
+        self._update_status("就绪 — 无活动画布，请新建或打开 PNG")
 
     # ================================================================== UI
     def _build_menu(self) -> None:
@@ -112,12 +126,12 @@ class TextureEditorApp(ctk.CTk):
         menubar.add_cascade(label="编辑", menu=edit_m)
 
         view_m = tk.Menu(menubar, tearoff=0)
-        view_m.add_checkbutton(
-            label="深色模式（摸鱼）",
-            variable=self.dark_var,
-            command=self._on_menu_dark,
-        )
+        self._theme_menu = tk.Menu(view_m, tearoff=0)
+        view_m.add_cascade(label="主题", menu=self._theme_menu)
+        view_m.add_command(label="另存为自定义主题…", command=self.cmd_save_theme_as)
+        view_m.add_command(label="删除当前自定义主题", command=self.cmd_delete_theme)
         menubar.add_cascade(label="视图", menu=view_m)
+        self._rebuild_theme_menu()
 
         self.configure(menu=menubar)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -151,14 +165,16 @@ class TextureEditorApp(ctk.CTk):
             size_bar, text="自由尺寸…", command=self.cmd_new_custom
         ).pack(fill="x", padx=4, pady=4)
 
-        self.dark_switch = ctk.CTkSwitch(
-            size_bar, text="深色模式", command=self._on_switch_dark
+        theme_row = ctk.CTkFrame(size_bar, fg_color="transparent")
+        theme_row.pack(fill="x", padx=4, pady=6)
+        ctk.CTkLabel(theme_row, text="主题").pack(side="left")
+        self.theme_option = ctk.CTkOptionMenu(
+            theme_row,
+            values=theme_display_names(),
+            command=self._on_theme_option,
         )
-        self.dark_switch.pack(anchor="w", padx=4, pady=6)
-        if self.dark_var.get():
-            self.dark_switch.select()
-        else:
-            self.dark_switch.deselect()
+        self.theme_option.set(self._theme.name)
+        self.theme_option.pack(side="left", padx=8, fill="x", expand=True)
 
     def _build_body(self) -> None:
         body = ctk.CTkFrame(self)
@@ -261,6 +277,7 @@ class TextureEditorApp(ctk.CTk):
             on_motion_extra=self._on_canvas_motion_placement,
             on_right_press=self._on_canvas_right_menu,
         )
+        win.apply_chrome(self._theme)
         self._windows.append(win)
         self._set_active(win)
         self._set_tool(self._current_tool)
@@ -288,8 +305,10 @@ class TextureEditorApp(ctk.CTk):
         if self.active_window is win:
             self.active_window = self._windows[0] if self._windows else None
         win.destroy()
-        if not self._windows:
-            self.new_canvas_window(16, 16)
+        if self.active_window is None:
+            self._update_status("就绪 — 无活动画布，请新建或打开 PNG")
+        else:
+            self._set_active(self.active_window)
 
     def current_canvas(self):
         if self.active_window is None:
@@ -674,28 +693,72 @@ class TextureEditorApp(ctk.CTk):
         self._update_clip_status()
         self._update_status("已取消放置")
 
-    def _on_menu_dark(self) -> None:
-        dark = bool(self.dark_var.get())
-        if dark:
-            self.dark_switch.select()
+    def _rebuild_theme_menu(self) -> None:
+        self._theme_menu.delete(0, "end")
+        for t in list_themes():
+            self._theme_menu.add_command(
+                label=t.name,
+                command=lambda tid=t.id: self.apply_theme(get_theme(tid)),
+            )
+
+    def _refresh_theme_option(self) -> None:
+        names = theme_display_names()
+        self.theme_option.configure(values=names)
+        self._syncing_theme = True
+        try:
+            self.theme_option.set(self._theme.name)
+        finally:
+            self._syncing_theme = False
+        self._rebuild_theme_menu()
+
+    def _on_theme_option(self, name: str) -> None:
+        if self._syncing_theme:
+            return
+        t = theme_by_name(name)
+        if t:
+            self.apply_theme(t)
+
+    def apply_theme(self, theme: Theme, *, persist: bool = True) -> None:
+        # 2026-12-15 cursor edit: 主题下拉 + chrome（方案_03）
+        self._theme = theme
+        apply_theme_appearance(theme)
+        if hasattr(self, "palette"):
+            self.palette.apply_chrome(theme)
+        for win in getattr(self, "_windows", []):
+            try:
+                win.apply_chrome(theme)
+            except Exception:
+                pass
+        if hasattr(self, "theme_option"):
+            self._refresh_theme_option()
+        if persist:
+            save_config_value("active_theme", theme.id)
+            self.app_config["active_theme"] = theme.id
+            self._update_status(f"已切换主题：{theme.name}")
+
+    def cmd_save_theme_as(self) -> None:
+        def _on_saved(theme: Theme) -> None:
+            self.apply_theme(theme)
+            self._update_status(f"已保存主题：{theme.name}")
+
+        SaveThemeDialog(self, self._theme, on_saved=_on_saved)
+
+    def cmd_delete_theme(self) -> None:
+        if self._theme.builtin:
+            messagebox.showinfo("删除主题", "内置主题不可删除。", parent=self)
+            return
+        if not messagebox.askyesno(
+            "删除主题",
+            f"确定删除自定义主题「{self._theme.name}」？",
+            parent=self,
+        ):
+            return
+        tid = self._theme.id
+        if delete_custom_theme(tid):
+            self.apply_theme(get_theme("light"))
+            self._update_status(f"已删除主题，已回退到浅色")
         else:
-            self.dark_switch.deselect()
-        self.cmd_toggle_dark()
-
-    def _on_switch_dark(self) -> None:
-        dark = self.dark_switch.get() == 1
-        self.dark_var.set(dark)
-        self.cmd_toggle_dark()
-
-    def cmd_toggle_dark(self) -> None:
-        dark = bool(self.dark_var.get())
-        self.apply_dark_mode(dark)
-        save_config_value("dark_mode", dark)
-        self.app_config["dark_mode"] = dark
-        self._update_status("深色模式已开启" if dark else "已恢复浅色模式")
-
-    def apply_dark_mode(self, dark: bool) -> None:
-        set_dark_mode(dark)
+            messagebox.showwarning("删除主题", "删除失败。", parent=self)
 
     def _on_close(self) -> None:
         dirty = [w for w in self._windows if w.canvas_widget.dirty]

@@ -2,8 +2,8 @@
 """
 使用 pixel_drawer/src/.venv 中的 PyInstaller 打包为【单个】可执行文件。
 产物：pixel_drawer/dist/MCTextureEditor.exe
-同目录写入示例配置：pixel_drawer/dist/pd_config.json
-（运行时从 exe 所在目录读取 ./pd_config.json）
+同目录写入示例配置目录：pixel_drawer/dist/pd_configs/app.json
+（运行时从 exe 所在目录读取 ./pd_configs/）
 
 用法:
   python pixel_drawer/build_exe.py
@@ -72,14 +72,14 @@ def main() -> int:
         return result.returncode
 
     # 写出与 exe 同目录的示例配置（不覆盖用户已有文件）
-    cfg_path = dist / "pd_config.json"
+    cfg_dir = dist / "pd_configs"
+    cfg_path = cfg_dir / "app.json"
     if not cfg_path.is_file():
-        # 从源码默认配置生成，避免打包机 import 路径问题则内联一份
         sys.path.insert(0, str(src))
         try:
-            from pd_config import DEFAULT_CONFIG  # type: ignore
+            from pd_config import DEFAULT_APP_CONFIG  # type: ignore
 
-            data = DEFAULT_CONFIG
+            data = dict(DEFAULT_APP_CONFIG)
         except Exception:
             data = {
                 "max_canvas_size": 256,
@@ -87,12 +87,13 @@ def main() -> int:
                 "target_view_px": 512,
                 "undo_max_depth": 32,
                 "default_grid": True,
-                "dark_mode": False,
+                "active_theme": "light",
                 "console_geometry": "420x640",
                 "canvas_geometry": "640x700",
                 "min_view_zoom": 0.25,
                 "max_view_zoom": 8.0,
             }
+        cfg_dir.mkdir(parents=True, exist_ok=True)
         with cfg_path.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
@@ -102,7 +103,6 @@ def main() -> int:
 
     exe = dist / "MCTextureEditor.exe"
     if not exe.is_file():
-        # 非 Windows 时可能无 .exe 后缀
         exe = dist / "MCTextureEditor"
     print(f"打包完成（单文件）: {exe}")
     return 0
