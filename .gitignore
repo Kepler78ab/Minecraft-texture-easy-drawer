@@ -1,0 +1,44 @@
+# 虚拟环境
+src/.venv/
+.venv/
+venv/
+env/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+
+# 类型检查 / 测试 / 覆盖率
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.eggs/
+dist_pkg/
+
+# PyInstaller 构建产物（单文件 exe 与临时目录）
+build/
+dist/
+*.spec
+
+# IDE
+src/.idea/
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# 本地运行配置（exe 同目录；仓库内不提交个人改动）
+pd_config.json
+**/pd_config.json
+
+# 系统杂项
+.DS_Store
+Thumbs.db
+desktop.ini
